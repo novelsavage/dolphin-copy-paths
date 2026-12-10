@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""Dolphin で選択中のファイルのフルパスを、改行区切りでクリップボードに入れる。
+
+使い方:
+  dolphin-copy-paths            前面の Dolphin ウィンドウの選択を対象にする（ショートカット用）
+  dolphin-copy-paths FILE...    渡されたファイルを対象にする（右クリックメニュー用）
+
+前面の Dolphin に D-Bus でコピー（Ctrl+C 相当）を実行させ、
+Klipper に入った file:// URL をパスに直して書き戻す。
+"""
+import subprocess
+import sys
+import time
+from urllib.parse import unquote, urlparse
+
+QDBUS = "qdbus6"
+
+
+def qdbus(*args):
+    r = subprocess.run([QDBUS, *args], capture_output=True, text=True)
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def clipboard_get():
+    return qdbus("org.kde.klipper", "/klipper", "getClipboardContents") or ""
+
+
+def clipboard_set(text):
+    subprocess.run([QDBUS, "org.kde.klipper", "/klipper", "setClipboardContents", text], check=True)
+
+
+def active_dolphin_window():
+    services = [s.strip() for s in (qdbus() or "").splitlines() if s.strip().startswith("org.kde.dolphin")]
+    for svc in services:
+        for obj in (qdbus(svc) or "").splitlines():
+            obj = obj.strip()
+            if obj.startswith("/dolphin/") and obj.count("/") == 2:
+                if qdbus(svc, obj, "org.kde.dolphin.MainWindow.isActiveWindow") == "true":
+                    return svc, obj
+    return None
+
+
+def url_to_path(url):
+    if url.startswith("file://"):
+        return unquote(urlparse(url).path)
+    return url  # smb:// などはそのまま
+
+
+def notify(msg):
+    subprocess.run(["notify-send", "-a", "Dolphin", "-i", "edit-copy", "-t", "2000", "パスをコピー", msg],
+                   stderr=subprocess.DEVNULL)
+
+
+def main():
+    if len(sys.argv) > 1:
+        paths = sys.argv[1:]
+    else:
+        win = active_dolphin_window()
+        if not win:
+            return 1
+        svc, obj = win
+        before = clipboard_get()
+        marker = "⁣dolphin-copy-paths⁣"
+        clipboard_set(marker)  # 同じ選択を2回コピーしても変化を検出できるように
+        qdbus(svc, f"{obj}/actions/edit_copy", "trigger")
+        text = ""
+        for _ in range(40):  # 最大2秒待つ
+            time.sleep(0.05)
+            text = clipboard_get()
+            if text != marker:
+                break
+        if not text or text == marker or "://" not in text:
+            clipboard_set(before)  # 何も選択されていなかった
+            return 1
+        paths = [url_to_path(u) for u in text.split()]
+
+    clipboard_set("\n".join(paths))
+    notify(paths[0] if len(paths) == 1 else f"{len(paths)} 件のパスをコピーしました")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
